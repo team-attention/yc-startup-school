@@ -6,6 +6,8 @@ Extracts transcripts from ycombinator.com/library pages
 by parsing the data-page JSON attribute in server-rendered HTML.
 """
 
+from __future__ import annotations
+
 import argparse
 import html
 import json
@@ -13,7 +15,26 @@ import os
 import re
 import sys
 import time
+import unicodedata
 import urllib.request
+
+
+_DATA_PAGE_RE = re.compile(r'data-page=(?:"([^"]*)"|\'([^\']*)\')')
+
+
+def _extract_data_page(raw_html: str) -> dict | None:
+    """Extract and parse Inertia data-page JSON regardless of quote style."""
+    match = _DATA_PAGE_RE.search(raw_html)
+    if not match:
+        return None
+    encoded = match.group(1) if match.group(1) is not None else match.group(2)
+    return json.loads(html.unescape(encoded))
+
+
+def _yaml_quote(value: str) -> str:
+    """Serialize a scalar string safely as a double-quoted YAML value."""
+    normalized = re.sub(r"[\r\n]+", " ", str(value)).strip()
+    return json.dumps(normalized, ensure_ascii=False)
 
 
 def fetch_article(slug: str) -> dict | None:
@@ -23,31 +44,32 @@ def fetch_article(slug: str) -> dict | None:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             raw_html = resp.read().decode("utf-8")
-        match = re.search(r'data-page="([^"]*)"', raw_html)
-        if not match:
+        data = _extract_data_page(raw_html)
+        if not data:
             return None
-        decoded = html.unescape(match.group(1))
-        data = json.loads(decoded)
         return data["props"]["article"]
     except Exception as e:
         print(f"  ERROR fetching {slug}: {e}", file=sys.stderr)
         return None
 
 
-def fetch_library_carousel(carousel_name: str) -> list[dict]:
-    """Fetch all articles from a named carousel on the library page."""
+def fetch_library_data() -> dict | None:
+    """Fetch and parse the main YC Library index page once."""
     url = "https://www.ycombinator.com/library"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=15) as resp:
         raw_html = resp.read().decode("utf-8")
-    match = re.search(r'data-page="([^"]*)"', raw_html)
-    if not match:
+    return _extract_data_page(raw_html)
+
+
+def fetch_library_carousel(carousel_name: str, library_data: dict | None = None) -> list[dict]:
+    """Fetch all articles from a named carousel on the library page."""
+    data = library_data if library_data is not None else fetch_library_data()
+    if not data:
         return []
-    decoded = html.unescape(match.group(1))
-    data = json.loads(decoded)
-    for carousel in data["props"]["carousels"]:
-        if carousel["name"] == carousel_name:
-            return carousel["articles"]
+    for carousel in data.get("props", {}).get("carousels", []):
+        if carousel.get("name") == carousel_name:
+            return carousel.get("articles", [])
     return []
 
 
@@ -69,29 +91,29 @@ def article_to_markdown(article: dict, series: str) -> str:
 
     # Build frontmatter
     lines = ["---"]
-    lines.append(f'title: "{title}"')
-    lines.append(f'author: "{author}"')
-    lines.append(f'slug: "{slug}"')
-    lines.append(f'series: "{series}"')
+    lines.append(f"title: {_yaml_quote(title)}")
+    lines.append(f"author: {_yaml_quote(author)}")
+    lines.append(f"slug: {_yaml_quote(slug)}")
+    lines.append(f"series: {_yaml_quote(series)}")
     if youtube_id:
-        lines.append(f'youtube_id: "{youtube_id}"')
-        lines.append(f'youtube_url: "{youtube_url}"')
-    lines.append(f'source_url: "{source_url}"')
+        lines.append(f"youtube_id: {_yaml_quote(youtube_id)}")
+        lines.append(f"youtube_url: {_yaml_quote(youtube_url)}")
+    lines.append(f"source_url: {_yaml_quote(source_url)}")
     if description:
-        lines.append(f'description: "{description}"')
+        lines.append(f"description: {_yaml_quote(description)}")
     if categories:
-        cats = ", ".join(f'"{c}"' for c in categories)
+        cats = ", ".join(_yaml_quote(c) for c in categories)
         lines.append(f"categories: [{cats}]")
     if duration:
         lines.append(f"duration_seconds: {duration}")
     if created_at:
-        lines.append(f'created_at: "{created_at}"')
+        lines.append(f"created_at: {_yaml_quote(created_at)}")
     if chapters:
         lines.append("chapters:")
         for ch in chapters:
             if isinstance(ch, list) and len(ch) >= 2:
-                lines.append(f'  - time: {ch[0]}')
-                lines.append(f'    title: "{ch[1]}"')
+                lines.append(f"  - time: {ch[0]}")
+                lines.append(f"    title: {_yaml_quote(ch[1])}")
     has_transcript = len(transcript.strip()) > 0
     lines.append(f"has_transcript: {str(has_transcript).lower()}")
     lines.append("---")
@@ -121,23 +143,35 @@ def article_to_markdown(article: dict, series: str) -> str:
     return "\n".join(lines)
 
 
-def slugify(title: str) -> str:
-    """Convert title to filesystem-safe name."""
-    s = title.lower()
-    s = re.sub(r"[^a-z0-9\s-]", "", s)
+def slugify(title: str, fallback: str = "untitled") -> str:
+    """Convert title to filesystem-safe name while preserving diacritics and non-Latin scripts."""
+    decomposed = unicodedata.normalize("NFKD", title)
+    stripped = unicodedata.normalize(
+        "NFC", "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    )
+    s = stripped.lower()
+    s = re.sub(r"[^\w\s-]", "", s, flags=re.UNICODE).replace("_", "-")
     s = re.sub(r"[\s]+", "-", s)
-    s = re.sub(r"-+", "-", s)
-    return s.strip("-")[:80]
+    s = re.sub(r"-+", "-", s).strip("-")
+    if not s:
+        fb = re.sub(r"[^\w-]", "-", fallback.lower()).strip("-")
+        return (fb or "untitled")[:80]
+    return s[:80]
 
 
-def scrape_carousel(carousel_name: str, output_dir: str, series: str):
+def scrape_carousel(
+    carousel_name: str,
+    output_dir: str,
+    series: str,
+    library_data: dict | None = None,
+):
     """Scrape all articles from a carousel and save to output_dir."""
     print(f"\n{'='*60}")
     print(f"Scraping: {carousel_name}")
     print(f"Output:   {output_dir}")
     print(f"{'='*60}")
 
-    articles = fetch_library_carousel(carousel_name)
+    articles = fetch_library_carousel(carousel_name, library_data=library_data)
     print(f"Found {len(articles)} articles in carousel")
 
     os.makedirs(output_dir, exist_ok=True)
@@ -155,7 +189,7 @@ def scrape_carousel(carousel_name: str, output_dir: str, series: str):
             continue
 
         md = article_to_markdown(article, series)
-        filename = f"{slugify(title)}.md"
+        filename = f"{slugify(title, fallback=slug)}.md"
         filepath = os.path.join(output_dir, filename)
 
         with open(filepath, "w", encoding="utf-8") as f:
@@ -203,9 +237,10 @@ def main():
     }
 
     if args.target == "all":
+        shared_library_data = fetch_library_data()
         for key in targets:
             carousel_name, out_dir, series = targets[key]
-            scrape_carousel(carousel_name, out_dir, series)
+            scrape_carousel(carousel_name, out_dir, series, library_data=shared_library_data)
     else:
         carousel_name, out_dir, series = targets[args.target]
         scrape_carousel(carousel_name, out_dir, series)
